@@ -133,6 +133,23 @@ else
     check_warn "No Wi-Fi interface found (wlan0)"
 fi
 
+# Check 10: Bluetooth adapter
+echo
+if command -v hciconfig >/dev/null 2>&1; then
+    if hciconfig hci0 >/dev/null 2>&1; then
+        BT_STATE=$(hciconfig hci0 | grep -o "UP RUNNING" || true)
+        if [ -n "$BT_STATE" ]; then
+            check_pass "Bluetooth adapter found and active"
+        else
+            check_warn "Bluetooth adapter found but not active (run: sudo hciconfig hci0 up)"
+        fi
+    else
+        check_warn "No Bluetooth adapter found (optional — needed only for BT speaker output)"
+    fi
+else
+    check_warn "hciconfig not found (install bluez for Bluetooth support)"
+fi
+
 # Summary
 echo
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
