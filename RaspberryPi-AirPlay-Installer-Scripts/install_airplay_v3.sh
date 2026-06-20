@@ -3,7 +3,9 @@
 # ===================================================================================
 # Shairport-Sync AirPlay 2 ROBUST Installer - ENHANCED VERSION 3.0
 #
-# Tailored for: Raspberry Pi (Zero 2/3/4/5) with USB DAC
+# Tailored for: Raspberry Pi (Zero 2/3/4/5) with USB DAC, audio HAT
+#               or built-in audio (3.5mm jack / HDMI)
+# Optional:     Spotify Connect support via the raspotify package
 # Version: 3.0 - Production Ready
 # Features:
 #   - Comprehensive error handling with rollback capability
@@ -24,6 +26,17 @@ LOG_FILE="/tmp/airplay_install_$(date +%Y%m%d_%H%M%S).log"
 BACKUP_DIR="/tmp/airplay_backup_$(date +%Y%m%d_%H%M%S)"
 INSTALLATION_FAILED=0
 
+# Pinned upstream versions.
+# We deliberately build from stable release tags instead of the `master`
+# branches. Shairport-Sync 5.0 is a major rewrite that introduced a new
+# "encoded output format" engine; recent dev builds crash on some DACs with
+# "fatal error: Unexpected SPS_FORMAT_* with index N while outputting silence".
+# 5.0 also changed the config-file format, which our sed edits below do not
+# target. The 4.3.x line is the long-proven AirPlay 2 stable line and uses the
+# config keys this installer writes. nqptp 1.2.8 is the matching stable timer.
+SHAIRPORT_VERSION="4.3.7"
+NQPTP_VERSION="1.2.8"
+
 # Audio configuration variables
 audio_device=""
 audio_device_plug=""
@@ -33,6 +46,12 @@ mixer_control=""
 selected_device=""
 airplay_name=""
 disable_wifi_pm=false
+
+# Spotify Connect configuration
+install_spotify=false
+spotify_name=""
+spotify_bitrate="320"
+SPOTIFY_ZEROCONF_PORT="5354"
 
 # --- Cleanup Handler ---
 cleanup() {
@@ -45,6 +64,7 @@ cleanup() {
         # Stop services if they were started
         sudo systemctl stop shairport-sync 2>/dev/null || true
         sudo systemctl stop nqptp 2>/dev/null || true
+        sudo systemctl stop raspotify 2>/dev/null || true
 
         # Restore backups if they exist
         if [ -d "$BACKUP_DIR" ]; then
@@ -151,6 +171,74 @@ safe_cd() {
         cecho "red" "Failed to change directory to: $1"
         exit 1
     }
+}
+
+# Pin the card's hardware mixer to 100% and keep it there across reboots.
+# We drive AirPlay and Spotify with SOFTWARE volume (so each source has its own
+# independent volume), which means the DAC's hardware mixer must stay at maximum
+# as a common ceiling. How we keep it there depends on the audio stack:
+#   - PipeWire/WirePlumber (Pi OS Desktop, Debian 12/13): WirePlumber owns the
+#     ALSA mixer and restores its OWN saved level at session start, overriding
+#     anything an early boot service sets. The reliable way is to set it through
+#     PipeWire (wpctl), which WirePlumber then persists across reboots.
+#   - Plain ALSA (Pi OS Lite): no session manager, so a boot-time oneshot that
+#     forces every control to 100% on each boot is enough.
+pin_hardware_volume_max() {
+    local card="$1"
+    [ -z "$card" ] && return 0
+
+    # Always raise every control now and snapshot the ALSA state.
+    local ctl
+    while IFS= read -r ctl; do
+        [ -z "$ctl" ] && continue
+        amixer -c "$card" set "$ctl" 100% unmute > /dev/null 2>&1 || true
+    done < <(amixer -c "$card" scontrols 2>/dev/null | grep -oP "Simple mixer control '\K[^']+" || true)
+    sudo alsactl store > /dev/null 2>&1 || true
+
+    if command_exists wpctl; then
+        cecho "blue" "PipeWire detected — setting default sink to 100% (persisted by WirePlumber)..."
+        wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.0 >/dev/null 2>&1 || true
+        # An amixer boot service is pointless on PipeWire (runs too early, gets
+        # overridden) — remove any left over from an older install.
+        if [ -f /lib/systemd/system/airplay-volume.service ]; then
+            sudo systemctl disable airplay-volume.service >/dev/null 2>&1 || true
+            sudo rm -f /lib/systemd/system/airplay-volume.service
+            sudo systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+        cecho "green" "✓ Hardware volume pinned to maximum via PipeWire"
+        return 0
+    fi
+
+    # Plain ALSA: install a boot-time oneshot that forces 100% on every boot.
+    cecho "blue" "Installing boot-time max-volume service..."
+    local amixer_bin exec_lines=""
+    amixer_bin="$(command -v amixer || echo /usr/bin/amixer)"
+    while IFS= read -r ctl; do
+        [ -z "$ctl" ] && continue
+        exec_lines+="ExecStart=-$amixer_bin -c $card set \"$ctl\" 100% unmute"$'\n'
+    done < <(amixer -c "$card" scontrols 2>/dev/null | grep -oP "Simple mixer control '\K[^']+" || true)
+    [ -z "$exec_lines" ] && { cecho "yellow" "⚠ No mixer controls on card $card."; return 0; }
+
+    sudo tee /lib/systemd/system/airplay-volume.service > /dev/null <<EOF
+[Unit]
+Description=Set ALSA mixer to maximum volume for AirPlay
+After=sound.target alsa-restore.service
+Before=shairport-sync.service raspotify.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+${exec_lines}
+[Install]
+WantedBy=multi-user.target
+EOF
+    sudo systemctl daemon-reload >/dev/null 2>&1 || true
+    if sudo systemctl enable airplay-volume.service >/dev/null 2>&1; then
+        sudo systemctl start airplay-volume.service >/dev/null 2>&1 || true
+        cecho "green" "✓ Max volume will be re-applied on every boot"
+    else
+        cecho "yellow" "⚠ Could not enable boot-time volume service"
+    fi
 }
 
 # --- Pre-flight Checks ---
@@ -299,60 +387,55 @@ select_audio_device() {
 
     if [ -z "$all_cards" ]; then
         cecho "red" "❌ No audio devices detected at all!"
-        cecho "yellow" "   Make sure your USB DAC is properly connected."
-        cecho "yellow" "   Try: lsusb (to check if USB device is recognized)"
+        cecho "yellow" "   Make sure your audio output (USB DAC, HAT or built-in) is enabled."
+        cecho "yellow" "   Try: lsusb (to check if a USB device is recognized)"
+        cecho "yellow" "   Or:  sudo raspi-config (to enable built-in audio)"
         exit 1
     fi
 
-    # Show all detected devices
-    cecho "green" "Found these audio devices:"
-    echo "$all_cards" | nl -w2 -s'. '
-    echo
+    # Build the full list of available devices (built-in audio included)
+    mapfile -t all_devices < <(echo "$all_cards")
 
-    # Filter out built-in audio (bcm2835, Headphones, vc4-hdmi)
-    mapfile -t external_devices < <(echo "$all_cards" | grep -iv 'bcm2835\|Headphones\|vc4-hdmi' || true)
-
-    if [ ${#external_devices[@]} -eq 0 ]; then
-        cecho "yellow" "⚠ No external USB DAC detected!"
-        cecho "yellow" "   Only built-in audio found."
-        echo
-        read -p "Do you want to use built-in audio? (y/N): " use_builtin || true
-
-        if [[ "$use_builtin" =~ ^[Yy]$ ]]; then
-            mapfile -t external_devices < <(echo "$all_cards")
+    # Mark built-in devices so the user can recognise them in the menu
+    local device_labels=()
+    local i
+    for i in "${!all_devices[@]}"; do
+        local label="${all_devices[$i]}"
+        if echo "$label" | grep -qi 'bcm2835\|Headphones\|vc4-hdmi'; then
+            label="$label  [built-in]"
         else
-            cecho "yellow" "   Please:"
-            cecho "yellow" "   1. Connect your USB DAC"
-            cecho "yellow" "   2. Wait 5 seconds"
-            cecho "yellow" "   3. Run this script again"
-            exit 1
+            label="$label  [external/DAC]"
         fi
-    fi
+        device_labels+=("$label")
+    done
 
-    # Auto-select if only one device
-    if [ ${#external_devices[@]} -eq 1 ]; then
+    # Auto-select if only one device is available
+    if [ ${#all_devices[@]} -eq 1 ]; then
         cecho "green" "✓ Found one audio device, auto-selecting:"
-        cecho "magenta" "  → ${external_devices[0]}"
-        selected_device="${external_devices[0]}"
+        cecho "magenta" "  → ${device_labels[0]}"
+        selected_device="${all_devices[0]}"
     else
-        # Multiple devices - let user choose
-        cecho "yellow" "Found ${#external_devices[@]} audio devices:"
-        for i in "${!external_devices[@]}"; do
-            echo "  [$i] ${external_devices[$i]}"
+        cecho "yellow" "Found ${#all_devices[@]} audio devices:"
+        for i in "${!device_labels[@]}"; do
+            echo "  [$i] ${device_labels[$i]}"
         done
+        echo
+        cecho "blue" "You can select either a USB DAC / HAT or the Raspberry Pi's built-in audio"
+        cecho "blue" "(3.5mm jack / HDMI). Pick the one connected to your speakers/amplifier."
         echo
 
         local device_choice
         while true; do
-            read -p "Enter the number [0-$((${#external_devices[@]}-1))]: " device_choice || true
+            read -p "Enter the number [0-$((${#all_devices[@]}-1))]: " device_choice || true
 
-            if [[ "$device_choice" =~ ^[0-9]+$ ]] && [ "$device_choice" -lt "${#external_devices[@]}" ]; then
+            if [[ "$device_choice" =~ ^[0-9]+$ ]] && [ "$device_choice" -lt "${#all_devices[@]}" ]; then
                 break
             fi
             cecho "red" "Invalid selection. Please try again."
         done
 
-        selected_device="${external_devices[$device_choice]}"
+        selected_device="${all_devices[$device_choice]}"
+        cecho "green" "✓ Selected: ${device_labels[$device_choice]}"
     fi
 
     # Extract card and device numbers more reliably
@@ -478,6 +561,142 @@ configure_wifi() {
     echo
 }
 
+# --- Spotify Connect Configuration Prompt ---
+configure_spotify() {
+    echo
+    cecho "yellow" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    cecho "yellow" "   Step 4: Spotify Connect (optional)"
+    cecho "yellow" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    echo
+    cecho "cyan" "⏸  PLEASE RESPOND TO THIS PROMPT ⏸"
+    echo
+
+    cecho "blue" "Spotify Connect lets you stream from the Spotify app to this Pi."
+    cecho "blue" "It is installed via the raspotify package (requires Spotify Premium)"
+    cecho "blue" "and coexists with AirPlay: only one source plays at a time."
+    echo
+    cecho "green" ">>> "
+    read -p "Install Spotify Connect as well? (Y/n): " spotify_choice || true
+
+    if [[ -z "$spotify_choice" || "$spotify_choice" =~ ^[Yy]$ ]]; then
+        install_spotify=true
+        echo
+        read -p "Spotify device name (Enter for '$airplay_name'): " spotify_name || true
+        [ -z "$spotify_name" ] && spotify_name="$airplay_name"
+        spotify_name=$(echo "$spotify_name" | sed 's/[^a-zA-Z0-9 _-]//g')
+        cecho "green" "✓ Spotify Connect will be installed as '$spotify_name'"
+    else
+        install_spotify=false
+        cecho "yellow" "⚠ Spotify Connect will NOT be installed"
+    fi
+    echo
+}
+
+# --- Spotify Connect Installation (raspotify) ---
+install_spotify_connect() {
+    [ "$install_spotify" != true ] && return 0
+
+    cecho "blue" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    cecho "blue" "   Installing Spotify Connect (raspotify)..."
+    cecho "blue" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    log "Setting up raspotify..."
+
+    # Add raspotify apt repo if not already configured
+    if [ ! -f /etc/apt/sources.list.d/raspotify.list ]; then
+        cecho "yellow" "Adding raspotify apt repository..."
+        if ! curl -fsSL https://dtcooper.github.io/raspotify/key.asc \
+                | sudo tee /usr/share/keyrings/raspotify_key.asc > /dev/null; then
+            cecho "red" "❌ Failed to fetch raspotify repository key"
+            cecho "yellow" "   Skipping Spotify Connect installation, continuing..."
+            install_spotify=false
+            return 0
+        fi
+        sudo chmod 644 /usr/share/keyrings/raspotify_key.asc
+        echo 'deb [signed-by=/usr/share/keyrings/raspotify_key.asc] https://dtcooper.github.io/raspotify raspotify main' \
+            | sudo tee /etc/apt/sources.list.d/raspotify.list > /dev/null
+        sudo apt-get update -qq 2>&1 | tee -a "$LOG_FILE" || true
+    fi
+
+    log "Installing raspotify package..."
+    if ! sudo apt-get install -y raspotify 2>&1 | tee -a "$LOG_FILE"; then
+        cecho "red" "❌ Failed to install raspotify"
+        cecho "yellow" "   Skipping Spotify Connect installation, continuing..."
+        install_spotify=false
+        return 0
+    fi
+
+    # Configure raspotify via /etc/raspotify/conf
+    local raspotify_conf="/etc/raspotify/conf"
+    if [ ! -f "$raspotify_conf" ]; then
+        cecho "yellow" "⚠ $raspotify_conf not found after install — skipping config"
+        return 0
+    fi
+
+    # Defensive: never write an empty name. raspotify.service ships a default
+    # Environment="LIBRESPOT_NAME=raspotify (%H)"; an empty value here would let
+    # that default win and the speaker would show the wrong name.
+    if [ -z "$spotify_name" ]; then
+        spotify_name="${airplay_name:-$(hostname)}"
+        log "spotify_name was empty — falling back to '$spotify_name'"
+    fi
+
+    log "Configuring raspotify: name='$spotify_name' device='$audio_device_plug'"
+    sudo cp "$raspotify_conf" "$BACKUP_DIR/raspotify.conf" 2>/dev/null || true
+
+    # Replace any prior managed block, then append our settings
+    sudo sed -i '/^# >>> airplay-installer >>>$/,/^# <<< airplay-installer <<<$/d' "$raspotify_conf"
+    sudo tee -a "$raspotify_conf" > /dev/null <<EOF
+# >>> airplay-installer >>>
+LIBRESPOT_NAME="$spotify_name"
+LIBRESPOT_DEVICE="$audio_device_plug"
+LIBRESPOT_BITRATE="$spotify_bitrate"
+LIBRESPOT_INITIAL_VOLUME="100"
+LIBRESPOT_ZEROCONF_PORT="$SPOTIFY_ZEROCONF_PORT"
+# <<< airplay-installer <<<
+EOF
+
+    # Belt-and-suspenders for the device name. The raspotify unit ships an inline
+    # default Environment=LIBRESPOT_NAME="%N (%H)" (i.e. "raspotify (hostname)").
+    # The conf above is loaded via EnvironmentFile, which should override that
+    # default — but to remove any ambiguity we also drop in a systemd override
+    # that sets the same name. A drop-in is merged after the main unit, so our
+    # value deterministically wins and the speaker advertises the chosen name.
+    sudo mkdir -p /etc/systemd/system/raspotify.service.d
+    sudo tee /etc/systemd/system/raspotify.service.d/airplay-installer.conf > /dev/null <<EOF
+[Service]
+Environment=LIBRESPOT_NAME=$spotify_name
+EOF
+
+    # The raspotify unit was just installed by apt and auto-started with the
+    # default name. Reload units and do a clean stop→start (not a plain restart
+    # against the apt-spawned transitional state) so librespot re-reads the conf
+    # and advertises our name from a fresh process. (Defensive unmask in case a
+    # previous installer run left it masked.)
+    sudo systemctl unmask raspotify 2>/dev/null || true
+    sudo systemctl daemon-reload 2>&1 | tee -a "$LOG_FILE" || true
+    sudo systemctl enable raspotify 2>&1 | tee -a "$LOG_FILE" || true
+    sudo systemctl stop raspotify 2>/dev/null || true
+    sleep 1
+    sudo systemctl start raspotify 2>&1 | tee -a "$LOG_FILE" || true
+    sleep 3
+
+    # Verify the name actually landed in the conf (catches a silently-failed write)
+    if grep -qE "^LIBRESPOT_NAME=\"?${spotify_name}\"?$" "$raspotify_conf" 2>/dev/null; then
+        log "Verified LIBRESPOT_NAME='$spotify_name' in $raspotify_conf"
+    else
+        cecho "yellow" "⚠ Could not verify the Spotify name in $raspotify_conf"
+    fi
+
+    if check_service "raspotify"; then
+        cecho "green" "✓ Spotify Connect (raspotify) is running as '$spotify_name'"
+        cecho "blue"  "  Note: if Spotify still shows the old name, fully close and"
+        cecho "blue"  "        reopen the Spotify app (it caches discovered devices)."
+    else
+        cecho "yellow" "⚠ raspotify service is not active — check 'journalctl -u raspotify'"
+    fi
+    echo
+}
+
 # --- Main Installation ---
 main() {
     # Initialize log file immediately
@@ -486,7 +705,7 @@ main() {
     clear
     cecho "green" "╔═════════════════════════════════════════════════════╗"
     cecho "green" "║                                                     ║"
-    cecho "green" "║     AirPlay 2 Installer for Raspberry Pi + DAC     ║"
+    cecho "green" "║       AirPlay 2 Installer for Raspberry Pi          ║"
     cecho "green" "║                  Version $SCRIPT_VERSION                        ║"
     cecho "green" "║                                                     ║"
     cecho "green" "╚═════════════════════════════════════════════════════╝"
@@ -518,6 +737,7 @@ main() {
     select_audio_device
     get_airplay_name
     configure_wifi
+    configure_spotify
 
     # --- Confirmation ---
     echo
@@ -528,8 +748,13 @@ main() {
     echo
     cecho "yellow" "  📱 AirPlay Name:        $airplay_name"
     cecho "yellow" "  🔊 Audio Output:        $audio_device_plug"
-    cecho "yellow" "  🎚️  Volume Control:      ${mixer_control:-None (fixed volume)}"
+    cecho "yellow" "  🎚️  Volume Control:      Software (independent AirPlay/Spotify, DAC pinned 100%)"
     cecho "yellow" "  📡 Disable Wi-Fi PM:    $disable_wifi_pm"
+    if [ "$install_spotify" = true ]; then
+        cecho "yellow" "  🎧 Spotify Connect:     yes ($spotify_name)"
+    else
+        cecho "yellow" "  🎧 Spotify Connect:     no"
+    fi
     echo
     cecho "blue" "Installation will take 10-30 minutes depending on your Pi model."
     cecho "blue" "(Pi Zero 2 will be slower, Pi 4/5 will be faster)"
@@ -580,7 +805,7 @@ main() {
         build-essential git autoconf automake libtool pkg-config
         libpopt-dev libconfig-dev libasound2-dev
         avahi-daemon libavahi-client-dev libssl-dev
-        libsoxr-dev libplist-dev libsodium-dev
+        libsoxr-dev libplist-dev libplist-utils libsodium-dev
         libavutil-dev libavcodec-dev libavformat-dev
         uuid-dev libgcrypt20-dev xxd alsa-utils
     )
@@ -624,7 +849,9 @@ main() {
     safe_cd /tmp
     rm -rf nqptp 2>/dev/null || true
 
-    if ! git clone https://github.com/mikebrady/nqptp.git 2>&1 | tee -a "$LOG_FILE"; then
+    log "Pinning NQPTP to release $NQPTP_VERSION"
+    if ! git clone --branch "$NQPTP_VERSION" --depth 1 \
+            https://github.com/mikebrady/nqptp.git 2>&1 | tee -a "$LOG_FILE"; then
         cecho "red" "❌ Failed to clone NQPTP repository"
         cecho "yellow" "   Possible causes:"
         cecho "yellow" "   - No internet connection"
@@ -684,7 +911,9 @@ main() {
     safe_cd /tmp
     rm -rf shairport-sync 2>/dev/null || true
 
-    if ! git clone https://github.com/mikebrady/shairport-sync.git 2>&1 | tee -a "$LOG_FILE"; then
+    log "Pinning Shairport-Sync to release $SHAIRPORT_VERSION"
+    if ! git clone --branch "$SHAIRPORT_VERSION" --depth 1 \
+            https://github.com/mikebrady/shairport-sync.git 2>&1 | tee -a "$LOG_FILE"; then
         cecho "red" "❌ Failed to clone Shairport-Sync repository"
         cecho "yellow" "   Possible causes:"
         cecho "yellow" "   - No internet connection"
@@ -775,24 +1004,27 @@ FALLBACK_EOF
     sudo sed -i "s|^[[:space:]]*output_device = .*|        output_device = \"$audio_device_plug\";|" /etc/shairport-sync.conf
     sudo sed -i "s|^//[[:space:]]*output_device = .*|        output_device = \"$audio_device_plug\";|" /etc/shairport-sync.conf
 
-    # Set mixer control if available
-    if [ -n "$mixer_control" ]; then
-        log "Configuring mixer control: $mixer_control on hw:$card_number"
-        sudo sed -i "s|^//[[:space:]]*mixer_control_name = .*|        mixer_control_name = \"$mixer_control\";|" /etc/shairport-sync.conf
-        sudo sed -i "s|^[[:space:]]*mixer_control_name = .*|        mixer_control_name = \"$mixer_control\";|" /etc/shairport-sync.conf
-        # Also set mixer_device if needed (usually commented out by default)
-        sudo sed -i "s|^//[[:space:]]*mixer_device = .*|        mixer_device = \"hw:$card_number\";|" /etc/shairport-sync.conf
-        sudo sed -i "s|^[[:space:]]*mixer_device = .*|        mixer_device = \"hw:$card_number\";|" /etc/shairport-sync.conf
-    fi
+    # Use SOFTWARE volume — do NOT bind a hardware mixer.
+    # If shairport drives the hardware mixer (mixer_control_name), the AirPlay
+    # volume from your phone/Mac moves the shared DAC control and LEAVES it there
+    # when you disconnect, so a later Spotify session inherits that low ceiling.
+    # With software volume, AirPlay and Spotify each attenuate their own stream
+    # and the hardware PCM stays pinned at 100% (see pin_hardware_volume_max).
+    # Force these to commented regardless of any previous run's state.
+    log "Using software volume (no hardware mixer binding)"
+    sudo sed -i -E "s|^[[:space:]]*(//[[:space:]]*)?mixer_control_name[[:space:]]*=.*|//        mixer_control_name = \"PCM\";|" /etc/shairport-sync.conf
+    sudo sed -i -E "s|^[[:space:]]*(//[[:space:]]*)?mixer_device[[:space:]]*=.*|//        mixer_device = \"default\";|" /etc/shairport-sync.conf
 
-    # Set output format
+    # Set output format. S32 gives software volume the most headroom so low
+    # volumes don't lose audible detail (plughw converts to the DAC's real depth).
     sudo sed -i "s|^//[[:space:]]*output_rate = .*|        output_rate = \"auto\";|" /etc/shairport-sync.conf
     sudo sed -i "s|^[[:space:]]*output_rate = .*|        output_rate = \"auto\";|" /etc/shairport-sync.conf
-    sudo sed -i "s|^//[[:space:]]*output_format = .*|        output_format = \"S16\";|" /etc/shairport-sync.conf
-    sudo sed -i "s|^[[:space:]]*output_format = .*|        output_format = \"S16\";|" /etc/shairport-sync.conf
+    sudo sed -i "s|^//[[:space:]]*output_format = .*|        output_format = \"S32\";|" /etc/shairport-sync.conf
+    sudo sed -i "s|^[[:space:]]*output_format = .*|        output_format = \"S32\";|" /etc/shairport-sync.conf
 
-    # Set volume settings
-    sudo sed -i "s|^//[[:space:]]*volume_max_db = .*|        volume_max_db = 4.0;|" /etc/shairport-sync.conf
+    # Set volume settings. With software volume, volume_max_db = 0 means unity
+    # gain at the top of the dial (no digital amplification → no clipping).
+    sudo sed -i "s|^//[[:space:]]*volume_max_db = .*|        volume_max_db = 0.0;|" /etc/shairport-sync.conf
     sudo sed -i "s|^//[[:space:]]*default_airplay_volume = .*|        default_airplay_volume = -6.0;|" /etc/shairport-sync.conf
     sudo sed -i "s|^//[[:space:]]*high_volume_idle_timeout_in_minutes = .*|        high_volume_idle_timeout_in_minutes = 1;|" /etc/shairport-sync.conf
 
@@ -804,16 +1036,9 @@ FALLBACK_EOF
 
     cecho "green" "✓ Configuration file created and customized"
 
-    # Set mixer volume to maximum if available
-    if [ -n "$mixer_control" ]; then
-        cecho "blue" "Setting mixer volume to 100%..."
-        if amixer -c "$card_number" set "$mixer_control" 100% unmute > /dev/null 2>&1; then
-            sudo alsactl store > /dev/null 2>&1 || true
-            cecho "green" "✓ Mixer volume set to maximum"
-        else
-            cecho "yellow" "⚠ Could not set mixer volume (may not be supported)"
-        fi
-    fi
+    # Pin the DAC hardware mixer to 100% (and keep it there) so the software
+    # volumes of AirPlay and Spotify both have full range. PipeWire-aware.
+    pin_hardware_volume_max "$card_number"
     echo
 
     # --- Create/Update Systemd Service ---
@@ -879,6 +1104,9 @@ EOF
     fi
     echo
 
+    # --- Spotify Connect (optional) ---
+    install_spotify_connect
+
     # --- Wi-Fi Power Management Instructions ---
     if [ "$disable_wifi_pm" = true ]; then
         cecho "blue" "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -918,6 +1146,11 @@ EOF
         sudo ufw allow 320/udp comment 'NQPTP PTP' 2>&1 | tee -a "$LOG_FILE"
         # AirPlay ports
         sudo ufw allow 7000/tcp comment 'AirPlay' 2>&1 | tee -a "$LOG_FILE"
+
+        # Spotify Connect (librespot zeroconf) port if installed
+        if [ "$install_spotify" = true ]; then
+            sudo ufw allow "$SPOTIFY_ZEROCONF_PORT"/tcp comment 'librespot/Spotify Connect' 2>&1 | tee -a "$LOG_FILE"
+        fi
 
         cecho "green" "✓ Firewall rules added"
         echo
@@ -974,7 +1207,10 @@ EOF
     echo
     cecho "yellow" "  📱 Device Name:  $airplay_name"
     cecho "yellow" "  🔊 Audio Output: $audio_device_plug"
-    cecho "yellow" "  🎚️  Volume:       ${mixer_control:-Fixed (no hardware control)}"
+    cecho "yellow" "  🎚️  Volume:       Software (independent AirPlay/Spotify, DAC pinned 100%)"
+    if [ "$install_spotify" = true ]; then
+        cecho "yellow" "  🎧 Spotify Connect: $spotify_name (Premium account required)"
+    fi
     echo
     cecho "blue" "┌─────────────────────────────────────────────────────┐"
     cecho "blue" "│ How to use:                                         │"
